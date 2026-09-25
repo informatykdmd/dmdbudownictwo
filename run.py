@@ -1587,7 +1587,7 @@ def subpage():
 
 # ================== 50. URODZINY DARIUSZA ==================
 from zoneinfo import ZoneInfo
-import os, json, threading, uuid
+import os, json, threading, time, uuid
 
 try:
     import fcntl
@@ -1600,8 +1600,12 @@ DATA_FILE = os.path.join(DATA_DIR, '50-urodziny-dariusza.jsonl')
 DATA_FILE_LOCK = threading.Lock()
 UPLOAD_DIR = os.path.join(os.path.dirname(__file__), 'uploads', '50-urodziny-dariusza')
 UPLOAD_LOG_FILE = os.path.join(DATA_DIR, '50-urodziny-dariusza-uploady.jsonl')
-MAX_UPLOAD_FILE_SIZE = 50 * 1024 * 1024
+MAX_UPLOAD_BATCH_SIZE = 150 * 1024 * 1024
+MAX_UPLOAD_REQUEST_SIZE = MAX_UPLOAD_BATCH_SIZE + 1024 * 1024
 MAX_UPLOAD_FILES = 20
+UPLOAD_RESERVATION_TTL = 90
+UPLOAD_ACTIVE_TTL = 30 * 60
+UPLOAD_SLOT_FILE = os.path.join(DATA_DIR, '.50-urodziny-upload-slot.json')
 ALLOWED_UPLOADS = {
     '.jpg': {'image/jpeg'},
     '.jpeg': {'image/jpeg'},
@@ -1651,6 +1655,50 @@ def upload_signature_is_valid(extension: str, header: bytes) -> bool:
         return header[4:8] == b'ftyp'
     return False
 
+def reserve_upload_slot():
+    for _ in range(2):
+        now = time.time()
+        token = uuid.uuid4().hex
+        reservation = {'token': token, 'expires_at': now + UPLOAD_RESERVATION_TTL, 'active': False}
+        try:
+            descriptor = os.open(UPLOAD_SLOT_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as slot_file:
+                json.dump(reservation, slot_file)
+            return token
+        except FileExistsError:
+            try:
+                with open(UPLOAD_SLOT_FILE, 'r', encoding='utf-8') as slot_file:
+                    current = json.load(slot_file)
+                if current.get('expires_at', 0) > now:
+                    return None
+                os.remove(UPLOAD_SLOT_FILE)
+            except (OSError, ValueError, json.JSONDecodeError):
+                return None
+    return None
+
+def claim_upload_slot(token: str) -> bool:
+    try:
+        with open(UPLOAD_SLOT_FILE, 'r', encoding='utf-8') as slot_file:
+            reservation = json.load(slot_file)
+        if (not token or token != reservation.get('token') or
+                reservation.get('active') or reservation.get('expires_at', 0) <= time.time()):
+            return False
+        reservation.update({'active': True, 'expires_at': time.time() + UPLOAD_ACTIVE_TTL})
+        with open(UPLOAD_SLOT_FILE, 'w', encoding='utf-8') as slot_file:
+            json.dump(reservation, slot_file)
+        return True
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+
+def release_upload_slot(token: str):
+    try:
+        with open(UPLOAD_SLOT_FILE, 'r', encoding='utf-8') as slot_file:
+            reservation = json.load(slot_file)
+        if token == reservation.get('token'):
+            os.remove(UPLOAD_SLOT_FILE)
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+
 def save_uploaded_media(file_storage):
     original_name = os.path.basename(file_storage.filename or '')
     extension = os.path.splitext(original_name)[1].lower()
@@ -1676,7 +1724,7 @@ def save_uploaded_media(file_storage):
                 if not chunk:
                     break
                 total_size += len(chunk)
-                if total_size > MAX_UPLOAD_FILE_SIZE:
+                if total_size > MAX_UPLOAD_BATCH_SIZE:
                     raise ValueError('file_too_large')
                 output.write(chunk)
         if total_size == 0:
@@ -1694,18 +1742,39 @@ def save_uploaded_media(file_storage):
         'size': total_size,
     }
 
+@app.post('/api/ankieta/50-urodziny-dariusza/upload/slot')
+def reserve_50_urodziny_dariusza_upload():
+    token = reserve_upload_slot()
+    if not token:
+        response = jsonify({'ok': False, 'error': 'upload_busy', 'retry_after': 5})
+        response.headers['Retry-After'] = '5'
+        return response, 429
+    return jsonify({'ok': True, 'token': token}), 200
+
 @app.post('/api/ankieta/50-urodziny-dariusza/upload')
 def upload_50_urodziny_dariusza():
-    files = [item for item in request.files.getlist('media') if item.filename]
-    if not files:
-        return jsonify({'ok': False, 'error': 'missing_files'}), 400
-    if len(files) > MAX_UPLOAD_FILES:
-        return jsonify({'ok': False, 'error': 'too_many_files'}), 400
+    upload_token = request.headers.get('X-Upload-Token', '')
+    if not claim_upload_slot(upload_token):
+        return jsonify({'ok': False, 'error': 'invalid_or_expired_upload_slot'}), 409
 
     saved_files = []
     try:
+        if request.content_length and request.content_length > MAX_UPLOAD_REQUEST_SIZE:
+            return jsonify({'ok': False, 'error': 'batch_too_large'}), 413
+
+        files = [item for item in request.files.getlist('media') if item.filename]
+        if not files:
+            return jsonify({'ok': False, 'error': 'missing_files'}), 400
+        if len(files) > MAX_UPLOAD_FILES:
+            return jsonify({'ok': False, 'error': 'too_many_files'}), 400
+
+        batch_size = 0
         for uploaded_file in files:
-            saved_files.append(save_uploaded_media(uploaded_file))
+            saved_file = save_uploaded_media(uploaded_file)
+            saved_files.append(saved_file)
+            batch_size += saved_file['size']
+            if batch_size > MAX_UPLOAD_BATCH_SIZE:
+                raise ValueError('batch_too_large')
 
         append_jsonl(UPLOAD_LOG_FILE, {
             'submitted_at': datetime.now(ZoneInfo('Europe/Warsaw')).isoformat(),
@@ -1723,7 +1792,7 @@ def upload_50_urodziny_dariusza():
             saved_path = os.path.join(UPLOAD_DIR, saved_file['stored_name'])
             if os.path.exists(saved_path):
                 os.remove(saved_path)
-        status = 413 if str(error) == 'file_too_large' else 400
+        status = 413 if str(error) in {'file_too_large', 'batch_too_large'} else 400
         return jsonify({'ok': False, 'error': str(error)}), status
     except Exception:
         for saved_file in saved_files:
@@ -1731,6 +1800,8 @@ def upload_50_urodziny_dariusza():
             if os.path.exists(saved_path):
                 os.remove(saved_path)
         return jsonify({'ok': False, 'error': 'upload_failed'}), 500
+    finally:
+        release_upload_slot(upload_token)
 
 @app.post('/api/ankieta/50-urodziny-dariusza')
 def ankieta_50_urodziny_dariusza():

@@ -19,6 +19,8 @@
     .file-input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
     .upload-button { display: inline-block; margin: 0; padding: 12px 18px; color: #8b1e3f; background: #fff; border-radius: 7px; font-weight: 700; cursor: pointer; white-space: nowrap; }
     .upload-status { display: none; margin: 10px 0 0; font-size: 0.92rem; }
+    .upload-progress { display: none; width: 100%; height: 10px; margin-top: 12px; overflow: hidden; background: rgba(255, 255, 255, 0.28); border-radius: 999px; }
+    .upload-progress__bar { width: 0; height: 100%; background: #fff; border-radius: inherit; transition: width 0.2s ease; }
     .layout { display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(420px, 1.15fr); gap: 32px; align-items: start; }
     .invitation-image { display: block; width: 100%; height: auto; border-radius: 12px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.16); }
     .intro { margin: 0 0 16px; line-height: 1.6; }
@@ -60,8 +62,11 @@
   <form id="uploadForm" class="upload-cta" enctype="multipart/form-data">
     <div class="upload-copy">
       <strong>Masz ze mną jakieś zdjęcia?</strong>
-      <span>Jeżeli masz zdjęcia lub filmy, na których jestem, wrzuć je tutaj. Możesz wybrać kilka plików naraz (zdjęcia lub MP4, maksymalnie 50 MB każdy).</span>
+      <span>Jeżeli masz zdjęcia lub filmy, na których jestem, wrzuć je tutaj. Możesz wybrać kilka plików naraz (zdjęcia lub MP4, maksymalnie 150 MB łącznie).</span>
       <div id="uploadStatus" class="upload-status" role="status" aria-live="polite"></div>
+      <div id="uploadProgress" class="upload-progress" role="progressbar" aria-label="Postęp przesyłania" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div id="uploadProgressBar" class="upload-progress__bar"></div>
+      </div>
     </div>
     <div class="upload-controls">
       <input id="media" class="file-input" type="file" name="media" accept="image/jpeg,image/png,image/gif,image/webp,image/heic,image/heif,video/mp4" multiple />
@@ -119,19 +124,69 @@
     const uploadForm = document.getElementById('uploadForm');
     const mediaInput = document.getElementById('media');
     const uploadStatus = document.getElementById('uploadStatus');
+    const uploadProgress = document.getElementById('uploadProgress');
+    const uploadProgressBar = document.getElementById('uploadProgressBar');
     const form = document.getElementById('ankietaForm');
     const ok = document.getElementById('ok');
     const err = document.getElementById('err');
     const fileWord = count => count === 1 ? 'plik' : (count >= 2 && count <= 4 ? 'pliki' : 'plików');
 
+    let uploadInProgress = false;
+    const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+    async function waitForUploadSlot() {
+      while (true) {
+        const response = await fetch('/api/ankieta/50-urodziny-dariusza/upload/slot', {
+          method: 'POST',
+          cache: 'no-store'
+        });
+        const result = await response.json();
+        if (response.ok && result.ok) return result.token;
+        if (response.status !== 429) throw new Error(result.error || 'slot_failed');
+        uploadStatus.textContent = 'Inna osoba właśnie przesyła pliki — czekamy na swoją kolej…';
+        await wait((result.retry_after || 5) * 1000);
+      }
+    }
+
+    function sendFiles(data, token) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/ankieta/50-urodziny-dariusza/upload');
+        xhr.setRequestHeader('X-Upload-Token', token);
+        xhr.responseType = 'json';
+
+        xhr.upload.addEventListener('progress', event => {
+          if (!event.lengthComputable) return;
+          const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
+          uploadProgressBar.style.width = `${percent}%`;
+          uploadProgress.setAttribute('aria-valuenow', String(percent));
+          uploadStatus.textContent = `Przesyłanie plików: ${percent}% — nie zamykaj tej strony.`;
+        });
+        xhr.addEventListener('load', () => {
+          if (xhr.status >= 200 && xhr.status < 300 && xhr.response?.ok) resolve(xhr.response);
+          else reject(new Error(xhr.response?.error || 'upload_failed'));
+        });
+        xhr.addEventListener('error', () => reject(new Error('network_error')));
+        xhr.addEventListener('abort', () => reject(new Error('upload_aborted')));
+        xhr.send(data);
+      });
+    }
+
+    window.addEventListener('beforeunload', event => {
+      if (!uploadInProgress) return;
+      event.preventDefault();
+      event.returnValue = '';
+    });
+
     mediaInput.addEventListener('change', async () => {
       const files = Array.from(mediaInput.files || []);
       if (!files.length) return;
 
-      if (files.length > 20 || files.some(file => file.size > 50 * 1024 * 1024)) {
+      const totalSize = files.reduce((sum, file) => sum + file.size, 0);
+      if (files.length > 20 || totalSize > 150 * 1024 * 1024) {
         uploadStatus.textContent = files.length > 20
           ? 'Możesz przesłać maksymalnie 20 plików naraz.'
-          : 'Każdy plik może mieć maksymalnie 50 MB.';
+          : 'Wybrane pliki mają łącznie więcej niż 150 MB.';
         uploadStatus.style.display = 'block';
         mediaInput.value = '';
         return;
@@ -141,24 +196,26 @@
       const uploadButton = uploadForm.querySelector('.upload-button');
       uploadButton.style.pointerEvents = 'none';
       uploadButton.style.opacity = '0.65';
-      uploadStatus.textContent = `Przesyłanie ${files.length} ${files.length === 1 ? 'pliku' : 'plików'}…`;
+      uploadStatus.textContent = 'Przygotowywanie uploadu…';
       uploadStatus.style.display = 'block';
+      uploadProgress.style.display = 'block';
+      uploadProgressBar.style.width = '0%';
+      uploadProgress.setAttribute('aria-valuenow', '0');
+      uploadInProgress = true;
 
       try {
-        const response = await fetch('/api/ankieta/50-urodziny-dariusza/upload', {
-          method: 'POST',
-          body: data,
-          cache: 'no-store'
-        });
-        const result = await response.json();
-        if (!response.ok || !result.ok) throw new Error(result.error || 'upload_failed');
+        const token = await waitForUploadSlot();
+        const result = await sendFiles(data, token);
+        uploadProgressBar.style.width = '100%';
+        uploadProgress.setAttribute('aria-valuenow', '100');
         uploadStatus.textContent = `Dziękuję! Przesłano ${result.uploaded} ${fileWord(result.uploaded)}.`;
         mediaInput.value = '';
       } catch (error) {
-        uploadStatus.textContent = error.message === 'file_too_large'
-          ? 'Jeden z plików przekracza limit 50 MB.'
+        uploadStatus.textContent = ['file_too_large', 'batch_too_large'].includes(error.message)
+          ? 'Wybrane pliki przekraczają łączny limit 150 MB.'
           : 'Nie udało się przesłać plików. Sprawdź ich format i spróbuj ponownie.';
       } finally {
+        uploadInProgress = false;
         uploadButton.style.pointerEvents = '';
         uploadButton.style.opacity = '';
       }
