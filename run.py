@@ -788,9 +788,9 @@ def before_request_logging():
 # def download_file():
 #     return send_from_directory(app.root_path, 'certum.txt')
 
-@app.route('/take-file/PT_A_2026.02.06_merge.zip')
+@app.route('/take-file/Operat_szacunkowy_dz_ew_nr_228_6_obręb_0020_Stanisławow_gmina_Pomiechówek.zip')
 def download_file():
-    return send_from_directory(app.root_path, 'PT_A_2026.02.06_merge.zip')
+    return send_from_directory(app.root_path, 'Operat_szacunkowy_dz_ew_nr_228_6_obręb_0020_Stanisławow_gmina_Pomiechówek.zip')
 
 @app.template_filter('smart_truncate')
 def smart_truncate(content, length=400):
